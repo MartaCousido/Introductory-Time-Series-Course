@@ -1,0 +1,474 @@
+---
+title: "Time Series Course"
+author: "Marta Cousido Rocha"
+date: "10/03/2026"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(forecast)
+library(ggplot2)
+library(fpp3)
+library(mgcv)
+```
+
+
+
+# Motivation
+
+In many applied contexts (e.g. fisheries science), data are collected sequentially over time. Treating these observations as independent often leads to misleading conclusions. Time series analysis provides tools to **understand temporal dependence**, **identify patterns**, and **build appropriate models** for inference and prediction.
+
+# Block 1 – Exploring a Time Series
+
+## 1. What makes time series data special?
+
+A time series is a sequence of observations ordered in time:
+
+* Observations are **not independent**
+* The order of the data matters
+* Past values may influence current values
+
+Typical features we look for:
+
+* **Trend**: A long-term increase or decrease in the series.
+* **Seasonality**: A pattern that repeats regularly and is tied to the calendar (e.g. the same months every year).
+* **Autocorrelation**: The tendency of observations close in time to be more similar to each other than to those further apart.
+* **Noise**: Random variability that is not explained by trend or seasonality.
+
+## 2. Simulating time series data
+
+In this tutorial, we use a **simulated time series** that captures dynamics similar to those commonly observed in ecological or fisheries contexts.  
+
+The purpose of using simulated data is pedagogical: real datasets often illustrate only some of the statistical features we want to discuss, whereas a carefully constructed simulation allows us to include, in a controlled and fully reproducible way, key characteristics such as trend, seasonality, and autocorrelated noise.  
+
+The simulated series consists of **monthly observations over 20 years**, which could, for example, resemble a CPUE (Catch Per Unit Effort) time series in a fisheries setting.
+
+**Note:** The following code block simulates the time series. You do **not** need to understand the details of that block code to follow the rest of the tutorial.
+
+
+```{r}
+set.seed(123)
+
+# Time structure
+n_years <- 20
+freq <- 12
+n <- n_years * freq
+time <- 1:n
+year <- rep(1:n_years, each = 12)
+month <- rep(1:12, times = n_years)
+
+# Long-term declining trend (linear but mild)
+trend <- 5 - 0.05 * year
+
+# Seasonal pattern (additive, stable amplitude)
+seasonal_pattern <- 0.8 * sin(2 * pi * month / 12)
+
+# AR(1) noise
+phi <- 0.5
+epsilon <- numeric(n)
+epsilon[1] <- rnorm(1, 0, 0.3)
+
+for(i in 2:n){
+  epsilon[i] <- phi * epsilon[i-1] + rnorm(1, 0, 0.3)
+}
+
+# Final time series (additive structure)
+ts <- trend + seasonal_pattern + epsilon
+
+# Ensure strictly positive
+ts <- ts - min(ts) + 0.5
+
+# Convert to time series
+ts_data <- ts(ts, start = c(2000,1), frequency = 12)
+
+ts_data
+
+```
+
+Below, we extract some characteristics of the time series, and plot it.
+
+```{r}
+# Basic info
+class(ts_data)
+start(ts_data)
+end(ts_data)
+frequency(ts_data)
+```
+
+  
+```{r}
+autoplot(ts_data) +
+  labs(title = "",
+       x = "Year/Month",
+       y = "Time series values")
+
+```
+
+Questions to consider:
+  
+* Is there an overall trend? (long-term increase or decrease)
+* Are there consistent patterns between months (seasonality)?
+* Are there years or months with unusually high or low values (noise)?
+  
+
+
+
+## 3. STL decomposition
+
+
+### STL Decomposition
+
+The STL (Seasonal-Trend decomposition using Loess) algorithm separates a time series into three components: **trend**, **seasonal**, and **remainder (noise)**. This decomposition helps us understand the underlying structure of a series by isolating long-term trends, recurring seasonal patterns, and irregular fluctuations.  
+
+
+
+
+```{r, warning=FALSE}
+stl_fit <- stl(ts_data, s.window = "periodic")
+autoplot(stl_fit) +
+ggtitle("STL Decomposition of time series") +
+xlab("Year/Month")
+
+# s.window = "periodic" forces the seasonal component to be identical
+# in every cycle of the series (e.g., the same pattern each year).
+# Alternatively, a numeric odd value (>= 7) can be provided to apply
+# LOESS smoothing, allowing the seasonal pattern to vary gradually over time.
+
+```
+
+Because our data are simulated, we **know the true underlying components**: the trend, the seasonal pattern, and the autocorrelated noise. This allows us to **compare the STL-estimated components with the true ones**, providing a clear illustration of how well the method captures the trend and seasonality. Such a comparison is especially useful pedagogically, as, of course, in real datasets the true components are unknown.
+
+```{r}
+true_components <- data.frame(
+  time = time(ts_data),
+  trend = trend,
+  seasonal = seasonal_pattern,
+  remainder = epsilon
+)
+
+true_components_long <- true_components %>%
+  pivot_longer(-time, names_to = "component", values_to = "value")
+
+ggplot(true_components_long, aes(x = time, y = value)) +
+  geom_line() +
+  facet_wrap(~component, scales = "free_y", ncol = 1) +
+  labs(title = "True Simulated Components",
+       x = "Year",
+       y = "") +
+  theme_minimal()
+```
+
+## 4. Autocorrelation 
+
+The Autocorrelation Function (ACF) measures how similar a time series is to its past values at different time lags (a lag is simply how many time steps back we look when comparing the series with itself). It helps identify repeating patterns over time, such as seasonal effects or persistent trends, by showing how strongly the series is related to previous observations. 
+
+When there is a strong seasonal pattern, such as yearly seasonality in monthly data, the ACF shows a prominent peak at the lag corresponding to the season length (e.g., lag 12 for annual seasonality). Lags immediately before and after this peak can also be high because autocorrelation “spills over” from neighboring months: months close to the seasonal peak are partially correlated due to the combined effects of trend and seasonality in the data. This creates a series of high correlations around the main seasonal lag rather than a single isolated spike.
+
+
+```{r}
+# ACF
+Acf(ts_data, main="ACF of time series")
+```
+
+In the ACF of the series, the first lags and the seasonal lags fall outside the significance bands. This indicates that the current value is primarily influenced by the immediately 3 preceding months (lag 1, 2 and 3) and by the same month in previous years (seasonal effects).
+
+# Block 2- Time Series Modeling 
+
+## Seasonal ARIMA-Autoregressive Integrated Moving Average (SARIMA)
+
+SARIMA models belong to the **Box–Jenkins family of classical time series models**, which are widely used to analyze and forecast sequential data.  
+
+These models provide a **structured way to describe the behavior of a time series over time**, including trends and seasonal cycles. By fitting a SARIMA model, we aim to capture these patterns in order to **understand the dynamics of the series and make short-term forecasts**, using only past observations.  
+
+**Intuitive explanation:**  
+
+> The value this month depends on:  
+> 1. **Past months (non-seasonal AR (Autoregressive)):** the series “remembers” recent values; if last month was high, this month is likely to be higher too.  
+> 2. **Past errors (non-seasonal MA (Moving Average)):** the series also adjusts for recent unexpected shocks; if last month’s observation was unusually high or low, it affects this month.  
+> 3. **Same month in previous years (seasonal AR/MA):** captures repeating seasonal patterns; for example, the same month last year can influence this month.  
+> 4. **Random noise:** everything unexplained by the above factors remains as unpredictable variation.  
+
+> **In other words:** AR terms capture short-term memory, MA terms correct for recent surprises, seasonal AR/MA terms capture repeating yearly patterns, and the noise term accounts for randomness. Together, they allow SARIMA models to **predict the series while accounting for both trend-like behavior and seasonal repetition**.
+
+
+In order to evaluate the predictive performance of the model, we split the time series into a training set and a test set. The training set contains all observations except the last 12 months and is used to fit the SARIMA model. The test set consists of the most recent 12 months and is used to assess how well the model predicts unseen future data. Importantly, in time series analysis we split the data chronologically (rather than randomly) to preserve the temporal structure and avoid using future information when fitting the model.
+
+```{r}
+# Total length of the series
+n <- length(ts_data)
+
+# Reserve last 12 months for testing
+train <- window(ts_data, end = c(time(ts_data)[n-12]))  # all but last 12
+test  <- window(ts_data, start = c(time(ts_data)[n-11])) # last 12
+
+# Fit SARIMA model on training data
+fit_sarima <- auto.arima(train, seasonal = TRUE)
+fit_sarima
+```
+
+The fitted SARIMA model can be written as:
+
+$$
+X_t = -0.0044\,t 
++ 0.4349\,X_{t-1} 
+- 0.0515\,X_{t-2} 
+- 0.1650\,X_{t-12} 
+- 0.1130\,X_{t-24} 
+- 0.8872\,\varepsilon_{t-12} 
++ \varepsilon_t
+$$
+
+where:
+
+- $X_t$ is the value of the time series at time $t$  
+- $\varepsilon_t$ is the white noise error term  
+- The AR terms multiply past values of the series  
+- The seasonal AR terms multiply values from previous seasonal cycles  
+- The seasonal MA term multiplies past seasonal errors  
+- The drift term ($-0.0044\,t$) represents a small deterministic linear trend
+
+**drift**
+  - The function adds a **small linear trend (drift)** automatically  to capture slow long-term changes.  
+
+
+After fitting the SARIMA model to the training data, we evaluate its performance by examining both the in-sample fit and the out-of-sample forecasts. First, we extract the fitted values corresponding to the training period to see how well the model captures the observed dynamics. Then, we generate forecasts for the next 12 months, corresponding to the test set. Finally, we plot the original series, the fitted values and the forecasts together to visually assess how accurately the model predicts unseen future observations.
+
+```{r}
+# Extract fitted values on training data
+fitted_train <- fitted(fit_sarima)
+
+# Forecast the next 12 months
+fc <- forecast(fit_sarima, h = 12)
+
+# Convert forecast to ts aligned with test
+fc_ts <- ts(fc$mean, start = time(test)[1], frequency = frequency(ts_data))
+
+# Plot everything
+plot(ts_data, col="gray", lwd=2, ylab="Series", xlab="Time",
+     main="SARIMA Fit and Forecast vs Observed")
+lines(fitted_train, col="blue", lwd=2)    # fitted on training
+lines(fc_ts, col="darkgreen", lwd=2)      # forecast
+points(time(test), test, col="red", pch=16) # observed test
+legend("bottomleft", legend=c("Original","Fitted (train)","Forecast","Observed test"),
+       col=c("gray","blue","darkgreen","red"), lwd=c(2,2,2,NA), pch=c(NA,NA,NA,16))
+
+```
+
+
+## Generalized Additive Model (GAM) for Time Series
+
+A **GAM** allows us to model the response as a **sum of smooth functions of predictors**.  
+For time series, we typically model the temporal trend using a smooth function of **time**, optionally including **seasonality**:
+
+\[
+X_t = \beta_0 + f_1(t) + f_2(\text{season}) + \epsilon_t
+\]
+
+- \(f_1(t)\) = smooth function capturing long-term trend  
+- \(f_2(\text{season})\) = optional smooth function to capture seasonal patterns  
+- \(\epsilon_t\) = residual (noise)
+
+As with the SARIMA model, we divide the series into a training set (all but the last 12 months) and a test set (the last 12 months). We fit the GAM to the training data and then use it to generate predictions for the test period, allowing us to evaluate the model’s predictive performance.
+
+```{r gam-seasonal, message=FALSE, warning=FALSE}
+# Training = all but last 12 months
+n <- length(ts_data)
+train <- window(ts_data, end = time(ts_data)[n-12])
+test  <- window(ts_data, start = time(ts_data)[n-11])
+
+# Numeric time variable
+time_train <- as.numeric(time(train))
+time_test  <- as.numeric(time(test))
+
+# Seasonal variable (month)
+month_train <- cycle(train)   # 1:12
+month_test  <- cycle(test)
+
+# Fit GAM with smooth trend and cyclic seasonal effect
+gam_fit <- gam(train ~ s(time_train) + s(month_train, bs="cc"), method="REML")
+
+plot(gam_fit)
+```
+
+```{r}
+# Fitted values on training
+fitted_train <- predict(gam_fit, newdata=data.frame(time_train=time_train, month_train=month_train))
+
+# Forecast next 12 months
+pred_test <- predict(gam_fit, newdata=data.frame(time_train=time_test, month_train=month_test))
+
+# Plot
+plot(ts_data, col="gray", lwd=2, ylab="Series", xlab="Time",
+     main="GAM Fit and Forecast (Trend + Seasonal)")
+lines(time_train, fitted_train, col="blue", lwd=2)   # fitted on training
+lines(time_test, pred_test, col="darkgreen", lwd=2)  # forecast
+points(time_test, test, col="red", pch=16)           # observed test
+legend("bottomleft", legend=c("Original","Fitted (train)","Forecast","Observed test"),
+       col=c("gray","blue","darkgreen","red"), lwd=c(2,2,2,NA), pch=c(NA,NA,NA,16))
+
+# Compute error measures
+measures_error_gam     <- accuracy(as.numeric(pred_test), as.numeric(test))
+measures_error_gam 
+```
+
+
+> **Interpretation:**  
+> The plots of the smooth functions (`s(time_train)` and `s(month_train)`) show how the GAM captures the structure of the series.  
+> - The **trend spline** (`s(time_train)`) models the long-term changes over time.  
+> - The **cyclic seasonal spline** (`s(month_train, bs="cc")`) captures recurring seasonal patterns within each year.  
+
+> **Checking residual patterns:**  
+> After fitting a GAM with trend and seasonal components, it is important to examine the residuals to see if there are still **unmodeled patterns**.  
+
+```{r}
+# Residuals from GAM
+res <- residuals(gam_fit)
+acf(res)
+```
+
+
+If, upon inspecting the residuals, we detect remaining **temporal correlation**, a possible approach is to **add an AR(1) structure** to the residuals.  
+
+Explanation: Inference in regression-type models assumes that, conditional on the fitted effects (trend, seasonality, covariates), the residuals are independent and identically distributed. If the smooth terms adequately capture the temporal structure and the residuals show no remaining autocorrelation, adding an AR(1) structure is not necessary. However, if residual autocorrelation persists, modeling it can improve the validity of inference.
+
+```{r gam-ar1-final, message=FALSE, warning=FALSE}
+
+# Integer time index for AR(1)
+
+time_idx_train <- 1:length(train)
+time_idx_test  <- (length(train)+1):(length(train)+length(test))
+
+
+# Fit GAM with smooth trend + seasonal effect + AR(1) residuals
+
+gam_ar1 <- gamm(train ~ s(time_idx_train) + s(month_train, bs="cc"),
+                correlation = corAR1(form = ~time_idx_train))
+
+gam_ar1
+```
+
+Check residuals autocorrelation again.
+
+```{r}
+# Residuals from the LME part (AR1 accounted)
+res_ar1 <- resid(gam_ar1$lme, type="normalized")
+
+acf(res_ar1, main="ACF of residuals after GAM + AR(1)")
+```
+
+The fitted trend and seasonal predictions from predict() only use the smooth components of the GAM.
+The AR(1) component models correlation in the residual noise, not systematic structure. While it could be used for very short-term prediction, its effect quickly vanishes and it represents random fluctuations. Therefore, forecasts are usually based only on the smooth trend and seasonal components, while the AR(1) is mainly used to improve inference and model realism.
+
+
+```{r}
+# Fitted values on training data
+fitted_train_ar1 <- predict(gam_ar1$gam,
+                            newdata = data.frame(
+                              time_idx_train = time_idx_train,
+                              month_train = month_train
+                            ))
+
+# Forecast next 12 months (using smooth component only)
+pred_test_ar1 <- predict(gam_ar1$gam,
+                         newdata = data.frame(
+                           time_idx_train = time_idx_test,
+                           month_train = month_test
+                         ))
+
+# Convert to ts objects for aligned plotting
+fitted_train_ar1_ts <- ts(fitted_train_ar1,
+                          start = start(train),
+                          frequency = frequency(train))
+
+pred_test_ar1_ts <- ts(pred_test_ar1,
+                       start = start(test),
+                       frequency = frequency(test))
+
+# Plot
+plot(ts_data, col="gray", lwd=2, ylab="Series", xlab="Time",
+     main="GAM + AR(1) Fit and Forecast")
+lines(fitted_train_ar1_ts, col="blue", lwd=2)     # fitted (training)
+lines(pred_test_ar1_ts, col="darkgreen", lwd=2)   # forecast
+points(time(test), test, col="red", pch=16)       # observed test
+
+legend("bottomleft",
+       legend=c("Original","Fitted (train)","Forecast","Observed test"),
+       col=c("gray","blue","darkgreen","red"),
+       lwd=c(2,2,2,NA),
+       pch=c(NA,NA,NA,16))
+
+
+```
+
+# Block 3- Compare time series
+
+In this section, we examine how to test whether two time series share the same temporal dynamics or not.
+
+Next block simulate two time series to use as an example in our model approach.
+
+```{r}
+set.seed(123)
+
+# Time settings
+n_years  <- 10
+freq     <- 12
+n        <- n_years * freq
+time     <- 1:n
+month    <- rep(1:12, n_years)
+
+# A: moderate increasing trend
+trend_A  <- 0.02 * time
+season_A <- 0.5 * sin(2*pi*month/12)
+
+y_A <- 2 + trend_A + season_A + rnorm(n, sd=0.3)
+
+#  B: stronger trend + same seasonal component
+trend_B  <- 0.04 * time
+season_B <- 0.5 * sin(2*pi*month/12)
+
+y_B <- 2 + trend_B + season_B + rnorm(n, sd=0.3)
+
+# Combine into one dataset
+data_all <- data.frame(
+  y     = c(y_A, y_B),
+  time  = rep(time, 2),
+  month = rep(month, 2),
+  group = factor(rep(c("A","B"), each=n))
+)
+
+```
+```{r}
+plot(y ~ time, data=data_all[data_all$group=="A",],
+     type="l", col="blue", ylim=range(data_all$y),
+     ylab="Response", xlab="Time",
+     main="Simulated Time Series")
+
+lines(y ~ time, data=data_all[data_all$group=="B",],
+      col="red")
+
+legend("topleft", legend=c(" A"," B"),
+       col=c("blue","red"), lwd=2)
+```
+
+In this section, we first fit a  model (gam_null) that includes a global trend and seasonal pattern, shared across groups, and only a group-level intercept to account for differences in mean levels. Then we fit a  model (gam_full) where both the trend and seasonal splines are allowed to differ by group. Finally, we fit a model (gam_trend) in which only the trend varies by group while the seasonal pattern is shared. Using anova() with a Chi-squared test, we formally compare these models.
+
+This approach allows us to systematically determine which aspects of the temporal dynamics—trend, seasonality, or both—are significantly different across groups.
+
+```{r}
+gam_null <- gam(y ~ group +
+                  s(time) +
+                  s(month, bs="cc"),
+                data=data_all, method="REML")
+gam_full <- gam(y ~ group +
+                  s(time, by=group) +
+                  s(month, bs="cc", by=group),
+                data=data_all, method="REML")
+gam_trend<- gam(y ~ group +
+                  s(time, by=group) +
+                  s(month, bs="cc"),
+                data=data_all, method="REML")
+anova(gam_null, gam_full, test="Chisq")
+anova(gam_trend, gam_full, test="Chisq")
+anova(gam_null, gam_trend, test="Chisq")
+```
